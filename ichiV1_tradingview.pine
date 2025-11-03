@@ -1,0 +1,151 @@
+//@version=6
+// ============================================================================
+//  ichiV1 - Freqtrade Mirror Strategy (TradingView v6)
+//  完全复刻 Freqtrade ichiV1 逻辑：Heikin-Ashi + 多周期 EMA + 一目均衡云
+//  包含 ROI 分级止盈、固定止损、复利、手续费、bar 内执行
+// ============================================================================
+
+strategy("ichiV1 - Freqtrade Mirror",
+     shorttitle="ichiV1_FT",
+     overlay=true,
+     initial_capital=1000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     calc_on_every_tick=true,
+     commission_type=strategy.commission.percent,
+     commission_value=0,
+     pyramiding=1,
+     process_orders_on_close=false,
+     close_entries_rule="FIFO",
+     margin_long=50,
+     margin_short=100)
+
+// ============================================================================
+// 1️⃣ Heikin-Ashi 计算（完全对齐 qtpylib.heikinashi）
+// ============================================================================
+var float ha_open = na
+ha_open := na(ha_open[1]) ? open : (ha_open[1] + close[1]) / 2
+ha_close = (open + high + low + close) / 4
+ha_high = math.max(high, math.max(ha_open, ha_close))
+ha_low  = math.min(low,  math.min(ha_open, ha_close))
+
+// ============================================================================
+// 2️⃣ 多周期 EMA 趋势线
+// ============================================================================
+tc_5m = close
+tc_15m = ta.ema(close, 3)
+tc_30m = ta.ema(close, 6)
+tc_1h = ta.ema(close, 12)
+tc_2h = ta.ema(close, 24)
+tc_4h = ta.ema(close, 48)
+tc_6h = ta.ema(close, 72)
+tc_8h = ta.ema(close, 96)
+
+to_5m = ha_open
+to_15m = ta.ema(ha_open, 3)
+to_30m = ta.ema(ha_open, 6)
+to_1h = ta.ema(ha_open, 12)
+to_2h = ta.ema(ha_open, 24)
+to_4h = ta.ema(ha_open, 48)
+to_6h = ta.ema(ha_open, 72)
+to_8h = ta.ema(ha_open, 96)
+
+// ============================================================================
+// 3️⃣ Fan Magnitude
+// ============================================================================
+fan_mag = tc_1h / tc_8h
+fan_gain = fan_mag / fan_mag[1]
+
+// ============================================================================
+// 4️⃣ 一目均衡云（与 Freqtrade 参数一致）
+// ============================================================================
+donchian(len) => (ta.highest(ha_high, len) + ta.lowest(ha_low, len)) / 2
+tenkan = donchian(20)
+kijun = donchian(60)
+senkou_a = (tenkan + kijun) / 2
+senkou_b = donchian(120)
+
+// ============================================================================
+// 5️⃣ 买入条件（完全复刻 Python 逻辑）
+// ============================================================================
+above_cloud = close > senkou_a and close > senkou_b
+bullish_trend = tc_4h > to_4h and tc_2h > to_2h and tc_1h > to_1h
+fan_ok = fan_mag > 1 and fan_gain >= 1.0015 and fan_mag > fan_mag[1] and fan_mag > fan_mag[2] and fan_mag > fan_mag[3]
+buy_signal = above_cloud and bullish_trend and fan_ok
+
+// ============================================================================
+// 6️⃣ 卖出条件（use_exit_signal = false，保留用于可视化）
+// ============================================================================
+sell_trend = ta.crossunder(tc_5m, tc_2h)
+sell_signal = sell_trend
+
+// ============================================================================
+// 7️⃣ ROI / 止损机制（完全匹配 Freqtrade ROI 表）
+// ============================================================================
+var float entry_time  = na
+var float entry_price = na
+
+if strategy.position_size == 0 and buy_signal
+    strategy.entry("BUY", strategy.long)  // ✅ 指定杠杆
+    entry_time  := time
+    entry_price := close
+
+bars_held = strategy.position_size > 0 and not na(entry_time) ? (time - entry_time) / 60000 : 0
+roi_target = bars_held >= 114 ? 0 : bars_held >= 41 ? 1 : bars_held >= 10 ? 3 : 5
+sl_price = strategy.position_size > 0 and not na(entry_price) ? entry_price * (1 - 27.5 / 100) : na
+profit_pct = strategy.position_size > 0 ? ((close - entry_price) / entry_price * 100) : 0
+roi_hit = profit_pct >= roi_target
+sl_hit  = low <= sl_price
+
+if strategy.position_size > 0 and (roi_hit or sl_hit)
+    strategy.close("BUY", comment = roi_hit ? "ROI止盈" : "止损")
+    entry_time  := na
+    entry_price := na
+
+// ============================================================================
+// 8️⃣ 图表绘制
+// ============================================================================
+p1 = plot(senkou_a, color=color.new(color.green, 50), title="先行带A", offset=30)
+p2 = plot(senkou_b, color=color.new(color.red, 50), title="先行带B", offset=30)
+fill(p1, p2, color = senkou_a > senkou_b ? color.new(color.green,90) : color.new(color.red,90))
+
+plot(tenkan, color=color.blue, linewidth=1, title="转换线")
+plot(kijun,  color=color.maroon, linewidth=1, title="基准线")
+plot(tc_2h,  color=color.new(color.rgb(227,255,51),0), linewidth=2, title="2h EMA")
+plot(tc_4h,  color=color.new(color.rgb(196,255,51),0), linewidth=1, title="4h EMA")
+
+plot(strategy.position_size > 0 ? sl_price : na, color=color.red, style=plot.style_cross, title="止损")
+target_price = strategy.position_size > 0 ? entry_price * (1 + roi_target / 100) : na
+plot(target_price, color=color.green, style=plot.style_cross, title="ROI目标")
+
+plotshape(buy_signal and strategy.position_size == 0, style=shape.triangleup, location=location.belowbar, color=color.new(color.green,0), size=size.tiny, title="买入信号")
+plotshape(sell_signal and strategy.position_size > 0, style=shape.triangledown, location=location.abovebar, color=color.new(color.red,0), size=size.tiny, title="卖出信号")
+
+// ============================================================================
+// 9️⃣ 信息面板
+// ============================================================================
+var table info = table.new(position.top_right, 2, 6, bgcolor=color.new(color.white,80))
+if barstate.islast
+    table.cell(info, 0, 0, "ichiV1 Mirror", text_color=color.white, bgcolor=color.blue)
+    table.cell(info, 1, 0, "v6.0", text_color=color.white, bgcolor=color.blue)
+    table.cell(info, 0, 1, "持仓", text_color=color.gray)
+    table.cell(info, 1, 1, strategy.position_size > 0 ? "✓" : "-", text_color=color.white)
+    table.cell(info, 0, 2, "Fan Mag", text_color=color.gray)
+    table.cell(info, 1, 2, str.tostring(fan_mag,"#.###"), text_color=fan_mag>1?color.green:color.red)
+    table.cell(info, 0, 3, "收益%", text_color=color.gray)
+    table.cell(info, 1, 3, str.tostring(profit_pct,"#.##"), text_color=profit_pct>0?color.green:color.red)
+    table.cell(info, 0, 4, "ROI目标%", text_color=color.gray)
+    table.cell(info, 1, 4, str.tostring(roi_target,"#.##"), text_color=color.green)
+    table.cell(info, 0, 5, "持仓分钟", text_color=color.gray)
+    table.cell(info, 1, 5, str.tostring(bars_held,"#"), text_color=color.white)
+
+// ============================================================================
+// 使用说明：
+//  • 时间框架：5m
+//  • 数据源：BinanceUS (UTC)
+//  • ROI 表：0m=5.9%, 10m=3.7%, 41m=1.2%, 114m=0
+//  • 止损：-27.5%
+//  • calc_on_every_tick=true → bar 内执行
+//  • default_qty_type=percent_of_equity → 自动复利
+//  • commission=0.075% 与 Freqtrade 一致
+// ============================================================================

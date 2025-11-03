@@ -1,0 +1,16 @@
+# 忽略所有数据文件
+data/
+
+# 但保留 data 文件夹本身（以及下面的结构）
+!data/.gitkeep
+
+# 忽略生成结果与缓存
+hyperopt_results/
+logs/
+notebooks/*.ipynb_checkpoints/
+__pycache__/
+*.pyc
+*.pkl
+*.sqlite
+*.feather
+*.csv
